@@ -22,3 +22,6 @@ frontend/dist/
 .vscode/
 .DS_Store
 Thumbs.db
+
+# Whole-brain checkpoints (scp'd directly onto the VM)
+models/whole-brain/*.pt

@@ -53,6 +53,7 @@ from .classifier import Classifier
 from .encoding import encode_prediction_png
 from .dzi_source import DzipSource
 from .features import extract_features
+from .whole_brain import create_whole_brain_router
 
 # ── Logging ───────────────────────────────────────────────────────────────────
 logging.basicConfig(level=logging.INFO)
@@ -386,6 +387,9 @@ def _auth(authorization: Optional[str]) -> Dict[str, Any]:
         return payload
     except AuthError as e:
         raise HTTPException(status_code=401, detail=str(e)) from e
+
+
+app.include_router(create_whole_brain_router(_auth))
 
 
 # ── Models ────────────────────────────────────────────────────────────────────
