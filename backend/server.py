@@ -62,10 +62,24 @@ logger = logging.getLogger(__name__)
 # ── App ───────────────────────────────────────────────────────────────────────
 app = FastAPI(title="Webilastik 2.0 Compute Server", version="2.0.0")
 
-_PROD_ORIGINS = os.environ.get(
-    "CORS_ORIGINS",
-    "https://app.ilastik.org,http://localhost:5173,http://localhost:8000",
-).split(",")
+_PROD_ORIGINS = [
+    origin.strip()
+    for origin in os.environ.get(
+        "CORS_ORIGINS",
+        ",".join(
+            [
+                "https://app.ilastik.org",
+                "https://webilastik.apps.ebrains.eu",
+                "https://quint-online.apps.ebrains.eu",
+                "https://staging.quint-online.apps.ebrains.eu",
+                "http://localhost:5173",
+                "http://localhost:8000",
+                "https://127.0.0.1:3000",
+            ]
+        ),
+    ).split(",")
+    if origin.strip()
+]
 
 app.add_middleware(
     CORSMiddleware,
