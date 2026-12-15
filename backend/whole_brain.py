@@ -13,6 +13,7 @@ import asyncio
 import io
 import json
 import logging
+import math
 import os
 import pathlib
 import re
@@ -23,7 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
-from fastapi import APIRouter, File, Form, Header, HTTPException, UploadFile
+from fastapi import APIRouter, Header, HTTPException, Request
 from PIL import Image
 
 logger = logging.getLogger(__name__)
@@ -627,12 +628,65 @@ def _list_models_sync() -> Dict[str, Any]:
     }
 
 
-def _predict_sync(
+def _select_dzi_level(width: int, height: int, max_long_edge: int) -> Tuple[int, int, int]:
+    """Return (level, level_width, level_height) for the highest DZI level <= max_long_edge."""
+    max_dim = max(width, height)
+    max_level = 0 if max_dim <= 1 else math.ceil(math.log2(max_dim))
+    levels: List[Tuple[int, int, int]] = []
+    cur_w, cur_h = width, height
+    for lvl in range(max_level, -1, -1):
+        levels.append((lvl, cur_w, cur_h))
+        cur_w = math.ceil(cur_w / 2)
+        cur_h = math.ceil(cur_h / 2)
+    # levels is high -> low; pick the highest resolution whose longest edge fits
+    for lvl, lw, lh in levels:
+        if max(lw, lh) <= max_long_edge:
+            return lvl, lw, lh
+    return levels[-1]
+
+
+def _fetch_dzip_preview_image(
+    dzip_url: str,
+    bearer_token: Optional[str],
+    max_long_edge: int = 256,
+) -> Tuple[Image.Image, int, int]:
+    """Fetch a low-resolution stitched section preview directly from an EBRAINS DZIP."""
+    from .dzi_source import DzipSource
+    from .security import validate_url
+
+    validate_url(dzip_url, proxy_only=True)
+    src = DzipSource(dzip_url, bearer_token=bearer_token)
+    dzi_name, meta = src.find_dzi()
+    level, lw, lh = _select_dzi_level(meta.width, meta.height, max_long_edge)
+    ts, ol = meta.tile_size, meta.overlap
+    cols = math.ceil(lw / ts)
+    rows = math.ceil(lh / ts)
+
+    if cols == 1 and rows == 1:
+        tile_arr = src.get_tile(dzi_name, level, 0, 0, meta.format)
+        return Image.fromarray(tile_arr), meta.width, meta.height
+
+    canvas = Image.new("RGB", (lw, lh), (255, 255, 255))
+    for row in range(rows):
+        for col in range(cols):
+            tile_arr = src.get_tile(dzi_name, level, col, row, meta.format)
+            left_ol = 0 if col == 0 else ol
+            top_ol = 0 if row == 0 else ol
+            dest_x = col * ts
+            dest_y = row * ts
+            core_w = min(ts, lw - dest_x)
+            core_h = min(ts, lh - dest_y)
+            crop = tile_arr[top_ol : top_ol + core_h, left_ol : left_ol + core_w]
+            canvas.paste(Image.fromarray(crop), (dest_x, dest_y))
+    return canvas, meta.width, meta.height
+
+
+def _predict_images_sync(
     model_path: pathlib.Path,
     plane: str,
     progression: str,
     sections: List[Dict[str, Any]],
-    image_bytes_list: List[bytes],
+    images: List[Image.Image],
 ) -> Dict[str, Any]:
     import torch
 
@@ -647,11 +701,10 @@ def _predict_sync(
     features = []
     mappings = []
     with torch.inference_mode():
-        for start in range(0, len(image_bytes_list), 12):
+        for start in range(0, len(images), 12):
             pixels = []
-            for raw in image_bytes_list[start : start + 12]:
-                with Image.open(io.BytesIO(raw)) as img:
-                    arr, mapping = _letterbox(img, image_size)
+            for img in images[start : start + 12]:
+                arr, mapping = _letterbox(img, image_size)
                 pixels.append(_encode_section_channels(arr, input_mode))
                 mappings.append(mapping)
             features.append(
@@ -725,6 +778,65 @@ def _predict_sync(
     }
 
 
+def _predict_sync(
+    model_path: pathlib.Path,
+    plane: str,
+    progression: str,
+    sections: List[Dict[str, Any]],
+    image_bytes_list: List[bytes],
+) -> Dict[str, Any]:
+    images: List[Image.Image] = []
+    for raw in image_bytes_list:
+        with Image.open(io.BytesIO(raw)) as img:
+            images.append(img.convert("RGB"))
+    return _predict_images_sync(model_path, plane, progression, sections, images)
+
+
+def _predict_from_dzip_urls_sync(
+    model_path: pathlib.Path,
+    plane: str,
+    progression: str,
+    sections: List[Dict[str, Any]],
+    bearer_token: Optional[str],
+) -> Dict[str, Any]:
+    t0 = time.perf_counter()
+    bundle = _get_or_load_model(model_path)
+    target_edge = max(256, int(bundle["meta"].get("image_size", 256)))
+
+    def _fetch_one(sec: Dict[str, Any]) -> Tuple[Image.Image, int, int]:
+        url = str(sec.get("dzip_url") or "").strip()
+        if not url:
+            raise ValueError(f"Missing dzip_url for section {sec.get('filename')!r}")
+        return _fetch_dzip_preview_image(url, bearer_token, max_long_edge=target_edge)
+
+    workers = min(8, max(1, len(sections)))
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="wb-dzip") as pool:
+        fetched = list(pool.map(_fetch_one, sections))
+
+    images: List[Image.Image] = []
+    enriched_sections: List[Dict[str, Any]] = []
+    for sec, (img, orig_w, orig_h) in zip(sections, fetched):
+        images.append(img)
+        enriched_sections.append(
+            {
+                **sec,
+                "width": sec.get("width") or orig_w,
+                "height": sec.get("height") or orig_h,
+            }
+        )
+
+    fetch_sec = time.perf_counter() - t0
+    logger.info(
+        "[whole-brain] fetched %d DZIP previews on VM in %.2fs",
+        len(images),
+        fetch_sec,
+    )
+    res = _predict_images_sync(model_path, plane, progression, enriched_sections, images)
+    res["elapsed_sec"] = round(time.perf_counter() - t0, 3)
+    res["fetch_sec"] = round(fetch_sec, 3)
+    return res
+
+
 def create_whole_brain_router(auth_fn: Callable[[Optional[str]], Dict[str, Any]]) -> APIRouter:
     """Create the authenticated `/whole-brain` router mounted into `backend.server`."""
     router = APIRouter(prefix="/whole-brain", tags=["whole-brain"])
@@ -740,8 +852,7 @@ def create_whole_brain_router(auth_fn: Callable[[Optional[str]], Dict[str, Any]]
     @router.post("/predict/{model_name}")
     async def predict_whole_brain(
         model_name: str,
-        manifest: str = Form(...),
-        files: List[UploadFile] = File(...),
+        request: Request,
         authorization: Optional[str] = Header(default=None),
     ):
         auth_fn(authorization)
@@ -755,12 +866,67 @@ def create_whole_brain_router(auth_fn: Callable[[Optional[str]], Dict[str, Any]]
             )
 
         model_path = _resolve_model_path(model_name)
+        content_type = (request.headers.get("content-type") or "").lower()
+        loop = asyncio.get_running_loop()
 
+        if "application/json" in content_type:
+            try:
+                parsed = await request.json()
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid JSON body: {exc}") from exc
+            if not isinstance(parsed, dict):
+                raise HTTPException(status_code=400, detail="Request body must be a JSON object.")
+
+            plane, progression = _normalize_plane_and_progression(
+                parsed.get("plane", ""),
+                parsed.get("progression", ""),
+            )
+            sections = parsed.get("sections")
+            if not isinstance(sections, list) or not (2 <= len(sections) <= _MAX_SECTIONS):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Request must include between 2 and {_MAX_SECTIONS} sections.",
+                )
+
+            bearer_token: Optional[str] = None
+            if authorization:
+                parts = authorization.split()
+                bearer_token = parts[1] if len(parts) == 2 else authorization
+
+            try:
+                return await loop.run_in_executor(
+                    _wb_executor,
+                    _predict_from_dzip_urls_sync,
+                    model_path,
+                    plane,
+                    progression,
+                    sections,
+                    bearer_token,
+                )
+            except HTTPException:
+                raise
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            except Exception as exc:
+                logger.exception("[whole-brain] DZIP URL prediction failed for %s", model_name)
+                raise HTTPException(status_code=500, detail=f"Prediction failed: {exc}") from exc
+
+        # Fallback: multipart/form-data upload of local preview blobs
         try:
-            parsed = json.loads(manifest)
+            form = await request.form()
+        except Exception as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Expected application/json or multipart/form-data: {exc}",
+            ) from exc
+
+        manifest_raw = form.get("manifest")
+        if not isinstance(manifest_raw, str):
+            raise HTTPException(status_code=400, detail="Missing 'manifest' form field.")
+        try:
+            parsed = json.loads(manifest_raw)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Invalid manifest JSON: {exc}") from exc
-
         if not isinstance(parsed, dict):
             raise HTTPException(status_code=400, detail="Manifest must be a JSON object.")
 
@@ -774,14 +940,15 @@ def create_whole_brain_router(auth_fn: Callable[[Optional[str]], Dict[str, Any]]
                 status_code=400,
                 detail=f"Manifest must include between 2 and {_MAX_SECTIONS} sections.",
             )
-        if len(files) != len(sections):
+        uploads = form.getlist("files")
+        if len(uploads) != len(sections):
             raise HTTPException(
                 status_code=400,
-                detail=f"Uploaded file count ({len(files)}) must match manifest sections ({len(sections)}).",
+                detail=f"Uploaded file count ({len(uploads)}) must match manifest sections ({len(sections)}).",
             )
 
         image_bytes_list: List[bytes] = []
-        for idx, upload in enumerate(files):
+        for idx, upload in enumerate(uploads):
             data = await upload.read()
             if not data:
                 raise HTTPException(status_code=400, detail=f"Uploaded image #{idx + 1} is empty.")
@@ -792,7 +959,6 @@ def create_whole_brain_router(auth_fn: Callable[[Optional[str]], Dict[str, Any]]
                 )
             image_bytes_list.append(data)
 
-        loop = asyncio.get_running_loop()
         try:
             return await loop.run_in_executor(
                 _wb_executor,
